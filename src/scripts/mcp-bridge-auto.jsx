@@ -2928,7 +2928,7 @@ var currentCommandId = "";
 // command under concurrent/rapid tool dispatch). The server matches results purely
 // by _commandId, so AE never needs to write the command file at all.
 var lastProcessedCommandId = "";
-var BRIDGE_VERSION = "1.13.0-mcp-enhanced";
+var BRIDGE_VERSION = "1.14.0-mcp-enhanced";
 // Pure read-only commands: they never mutate the project, so we skip the undo
 // group for them (no empty "MCP: ping" entries cluttering Edit > Undo History).
 var READ_ONLY_COMMANDS = {
@@ -2979,6 +2979,29 @@ function getCommandFilePath() {
 }
 function getResultFilePath() {
     return getBridgeFolder().fsName + "/ae_mcp_result.json";
+}
+// Liveness files read by the server (see bridge-core.ts):
+//  ae_mcp_ack.json       - written the moment a command is picked up, so the
+//                          server knows AE is working on it and waits patiently.
+//  ae_mcp_heartbeat.json - written every HEARTBEAT_INTERVAL_MS while AE is idle,
+//                          so a timeout can say "AE busy" vs "panel closed".
+var HEARTBEAT_INTERVAL_MS = 2000;
+var lastHeartbeatMs = 0;
+function writeSmallJsonFile(name, obj) {
+    try {
+        var f = new File(getBridgeFolder().fsName + "/" + name);
+        f.encoding = "UTF-8";
+        if (f.open("w")) { f.write(JSON.stringify(obj)); f.close(); }
+    } catch (e) {}
+}
+function writeHeartbeat(autoOn) {
+    var now = new Date().getTime();
+    if (now - lastHeartbeatMs < HEARTBEAT_INTERVAL_MS) return;
+    lastHeartbeatMs = now;
+    writeSmallJsonFile("ae_mcp_heartbeat.json", { t: now, autoRun: !!autoOn, bridgeVersion: BRIDGE_VERSION });
+}
+function writeAck(commandId, command) {
+    writeSmallJsonFile("ae_mcp_ack.json", { commandId: commandId, command: command, t: new Date().getTime() });
 }
 function getProjectInfo() {
     var project = app.project;
@@ -4472,9 +4495,18 @@ function executeCommand(command, args) {
 }
 
 
+// The log box is capped: it used to grow forever, and every line rewrites the
+// whole box, so after a long session each command spent 1s+ just logging
+// (measured: ~0.26ms per existing line per command) and froze AE's UI with it.
+var MAX_LOG_CHARS = 8000;
 function logToPanel(message) {
     var timestamp = new Date().toLocaleTimeString();
-    logText.text = timestamp + ": " + message + "\n" + logText.text;
+    var text = timestamp + ": " + message + "\n" + logText.text;
+    if (text.length > MAX_LOG_CHARS) {
+        var cut = text.lastIndexOf("\n", MAX_LOG_CHARS);
+        text = text.substring(0, cut > 0 ? cut : MAX_LOG_CHARS);
+    }
+    logText.text = text;
 }
 
 
@@ -4489,8 +4521,10 @@ function checkForCommands() {
         try { if ($.global.mcpCheckTaskId != null) app.cancelTask($.global.mcpCheckTaskId); } catch (e) {}
         return;
     }
-    if (!autoOn || isChecking) return;
-    
+    if (isChecking) return;
+    writeHeartbeat(autoOn);
+    if (!autoOn) return;
+
     isChecking = true;
     
     try {
@@ -4518,7 +4552,17 @@ function checkForCommands() {
                 if (commandKey && commandKey !== lastProcessedCommandId) {
                     lastProcessedCommandId = commandKey;
                     currentCommandId = commandData.commandId || "";
-                    executeCommand(commandData.command, commandData.args || {});
+                    var expiresAt = Number(commandData.expiresAtMs);
+                    if (expiresAt > 0 && new Date().getTime() > expiresAt) {
+                        // The server already gave up waiting (AE was busy too long).
+                        // Running it now would be a surprise late edit, so skip it.
+                        logToPanel("Skipped expired command: " + commandData.command + " (AE was busy when it arrived)");
+                    } else {
+                        writeAck(currentCommandId, commandData.command);
+                        executeCommand(commandData.command, commandData.args || {});
+                    }
+                    // Executing can take a while; count it as activity.
+                    lastHeartbeatMs = 0;
                 }
             }
         }

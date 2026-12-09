@@ -257,3 +257,112 @@ export function makeCommandIdFactory(now: () => number = () => Date.now()): () =
     return `${now()}-${seq}`;
   };
 }
+
+// ---------------------------------------------------------------------------
+// Bridge liveness: pickup acknowledgement, heartbeat and command expiry.
+//
+// Why: After Effects only runs the panel's scheduled poll when AE is IDLE. During
+// a RAM preview, frame rendering, an autosave, an open dialog, or while the user
+// is typing/dragging, no command is picked up at all. A fixed 7-8s wait therefore
+// "failed" whenever AE was briefly busy, and the abandoned command then ran LATE
+// (or was silently overwritten by a retry). The panel now:
+//   - writes ae_mcp_ack.json the moment it picks a command up, and
+//   - writes ae_mcp_heartbeat.json every couple of seconds while idle,
+// and skips any command whose expiresAtMs has passed. The server waits up to the
+// PICKUP timeout for the ack, then (once acked) up to the RUN timeout for the
+// result, and on failure reports WHICH stage failed instead of a bare timeout.
+// ---------------------------------------------------------------------------
+
+/** Default time to wait for AE to pick a command up (AE busy but alive). */
+export const DEFAULT_PICKUP_TIMEOUT_MS = 30000;
+/** Minimum time a picked-up command is allowed to run before we give up. */
+export const MIN_RUN_TIMEOUT_MS = 120000;
+
+/** Read an optional positive integer (ms) from the environment, else fallback. */
+export function envMs(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback;
+}
+
+/**
+ * Work out the current deadline for a bridge wait. Before the panel acknowledges
+ * the command we only wait `pickupTimeoutMs`; once it has picked the command up we
+ * know AE is working on it, so we allow `runTimeoutMs` from the moment of pickup
+ * (whichever deadline is later wins, so an ack can only ever extend the wait).
+ */
+export function bridgeWaitDeadline(
+  startMs: number,
+  pickupTimeoutMs: number,
+  runTimeoutMs: number,
+  ackSeenAtMs: number | null,
+): number {
+  const pickupDeadline = startMs + pickupTimeoutMs;
+  if (ackSeenAtMs === null) return pickupDeadline;
+  return Math.max(pickupDeadline, ackSeenAtMs + runTimeoutMs);
+}
+
+export interface BridgeHeartbeat {
+  t?: number; // epoch ms of the panel's last idle poll
+  autoRun?: boolean;
+  bridgeVersion?: string;
+}
+
+/**
+ * Build a human-readable explanation of a bridge timeout from what the panel last
+ * reported. `heartbeat` is the parsed heartbeat file (null if absent/unreadable);
+ * `acked` says whether the panel ever picked THIS command up.
+ */
+export function describeBridgeTimeout(opts: {
+  command?: string;
+  nowMs: number;
+  waitedMs: number;
+  acked: boolean;
+  ackAtMs: number | null;
+  heartbeat: BridgeHeartbeat | null;
+}): { stage: string; error: string; hint: string } {
+  const cmd = opts.command ? `'${opts.command}'` : "command";
+  const secs = (ms: number) => `${Math.round(ms / 100) / 10}s`;
+
+  if (opts.acked) {
+    const ranFor = opts.ackAtMs !== null ? opts.nowMs - opts.ackAtMs : opts.waitedMs;
+    return {
+      stage: "running",
+      error: `After Effects picked up ${cmd} but it has not finished after ${secs(ranFor)}.`,
+      hint: "AE is still working on it (heavy comp, render or large project). It may still complete: check the project before retrying, and use a larger timeoutMs for heavy operations.",
+    };
+  }
+
+  const hb = opts.heartbeat;
+  if (!hb || typeof hb.t !== "number") {
+    return {
+      stage: "no-heartbeat",
+      error: `After Effects never picked up ${cmd} (waited ${secs(opts.waitedMs)}), and the panel has never written a heartbeat.`,
+      hint: "Either the MCP Bridge panel is not open, or an OLD panel build is loaded. Run `npm run install-bridge`, restart After Effects and open Window > mcp-bridge-auto.jsx.",
+    };
+  }
+
+  const age = opts.nowMs - hb.t;
+  if (hb.autoRun === false) {
+    return {
+      stage: "auto-run-off",
+      error: `After Effects never picked up ${cmd}: 'Auto-run commands' is switched OFF in the bridge panel.`,
+      hint: "Tick 'Auto-run commands' in the MCP Bridge panel.",
+    };
+  }
+  // The panel heartbeats every ~2s while idle, so anything older than ~5s means
+  // AE has not been idle (or the panel is gone).
+  if (age > 5000) {
+    return {
+      stage: "ae-busy-or-panel-closed",
+      error: `After Effects never picked up ${cmd} (waited ${secs(opts.waitedMs)}). The panel's last idle poll was ${secs(age)} ago, so AE has not been idle since.`,
+      hint: "AE is busy (RAM preview playing, rendering, autosaving, a dialog open, or a field being edited) or the panel was closed. The command has expired and will NOT run late. Free up AE (stop preview, close dialogs) and retry.",
+    };
+  }
+  return {
+    stage: "not-picked-up",
+    error: `After Effects never picked up ${cmd} (waited ${secs(opts.waitedMs)}) although the panel polled ${secs(age)} ago.`,
+    hint: "The panel is alive but did not read the command. Check the bridge folder is the same on both sides (AE_MCP_BRIDGE_DIR) and look at the panel's Command Log for errors.",
+  };
+}

@@ -79,5 +79,15 @@ the bridge.
 - **Atomic writes:** command and result files are written to a temporary sibling
   and renamed into place, so a reader never sees a half-written file.
 - **One undo group per command:** a single Ctrl/Cmd+Z cleanly reverses any command.
+- **Pickup ack + heartbeat:** the panel writes `ae_mcp_ack.json` the moment it
+  picks a command up and `ae_mcp_heartbeat.json` every ~2s while AE is idle. The
+  server waits up to the pickup window (default 30s, `AE_MCP_PICKUP_TIMEOUT_MS`)
+  for the ack, then up to the run window (default 120s, `AE_MCP_RUN_TIMEOUT_MS`)
+  for the result, and a timeout names the stage that failed (AE busy, panel
+  closed, auto-run off, still running).
+- **Command expiry:** each command carries `expiresAtMs`; a panel that only gets
+  to it after the server gave up skips it, so abandoned commands never run late.
+- **Capped panel log:** the Command Log keeps the newest ~8,000 characters, so
+  per-command logging cost stays constant over long sessions.
 - **Errors surface as errors:** AE-side failures are flagged so the client treats
   them as errors, not silently successful output.

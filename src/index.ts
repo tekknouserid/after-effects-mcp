@@ -20,6 +20,12 @@ import {
   tail,
   nextPollDelay,
   POLL_START_MS,
+  DEFAULT_PICKUP_TIMEOUT_MS,
+  MIN_RUN_TIMEOUT_MS,
+  envMs,
+  bridgeWaitDeadline,
+  describeBridgeTimeout,
+  type BridgeHeartbeat,
 } from "./lib/bridge-core.js";
 import { collectPresetFiles } from "./lib/preset-scan.js";
 import { analyzeWavBuffer, WavAnalysis } from "./lib/wav.js";
@@ -114,26 +120,53 @@ function readResultsFromTempFile(): string {
 let lastCommandId = "";
 const nextCommandId = makeCommandIdFactory();
 
+// How long to wait for AE to PICK UP a command, and the minimum time a picked-up
+// command may RUN. Overridable per machine via env vars on the MCP server process.
+const PICKUP_TIMEOUT_MS = envMs(process.env, "AE_MCP_PICKUP_TIMEOUT_MS", DEFAULT_PICKUP_TIMEOUT_MS);
+const RUN_TIMEOUT_MS = envMs(process.env, "AE_MCP_RUN_TIMEOUT_MS", MIN_RUN_TIMEOUT_MS);
+
+function readJsonQuiet(file: string): any | null {
+  try {
+    if (!fs.existsSync(file)) return null;
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function readHeartbeat(): BridgeHeartbeat | null {
+  return readJsonQuiet(path.join(getAETempDir(), "ae_mcp_heartbeat.json"));
+}
+
+// Wait for the result of a bridge command.
+//  - Before the panel acknowledges the command, wait up to `pickupTimeoutMs`
+//    (AE only polls while idle, so it may be briefly busy).
+//  - Once the panel has acked it (ae_mcp_ack.json carries our id), AE is working
+//    on it, so wait up to max(timeoutMs, RUN_TIMEOUT_MS) from pickup.
+//  - A matching result is accepted at any time (also from an older panel that
+//    never writes acks).
+// On failure, the error says WHICH stage failed (never picked up / AE busy /
+// still running) using the panel's heartbeat, instead of a bare "timed out".
 async function waitForBridgeResult(
   expectedCommand?: string,
   timeoutMs: number = 5000,
   pollMs: number = 250,
   expectedId?: string,
+  pickupTimeoutMs: number = PICKUP_TIMEOUT_MS,
 ): Promise<string> {
   const start = Date.now();
-  const resultPath = path.join(getAETempDir(), "ae_mcp_result.json");
+  const dir = getAETempDir();
+  const resultPath = path.join(dir, "ae_mcp_result.json");
+  const ackPath = path.join(dir, "ae_mcp_ack.json");
   let lastSize = -1;
-  // Adaptive polling: start fast and back off toward pollMs (the cap), so quick
-  // commands return in tens of ms while long waits do not busy-spin.
   let delay = Math.min(POLL_START_MS, pollMs);
-  // Auto-migrate EVERY tool to id-based matching: if the caller didn't pass an
-  // explicit id, fall back to the id of the most recently queued command. This
-  // makes each tool wait for its OWN result instead of guessing by command name
-  // (which collides when the same command runs twice in a row). Captured once,
-  // up front, so it can't be clobbered by a later command during the await loop.
   const idToMatch = expectedId || lastCommandId || "";
+  const runTimeoutMs = Math.max(timeoutMs, RUN_TIMEOUT_MS);
+  // Never give up on pickup sooner than the tool's own timeout used to allow.
+  const pickupMs = Math.max(pickupTimeoutMs, Math.min(timeoutMs, pickupTimeoutMs * 4));
+  let ackSeenAt: number | null = null;
 
-  while (Date.now() - start < timeoutMs) {
+  while (Date.now() < bridgeWaitDeadline(start, pickupMs, runTimeoutMs, ackSeenAt)) {
     if (fs.existsSync(resultPath)) {
       try {
         const content = fs.readFileSync(resultPath, "utf8");
@@ -141,15 +174,12 @@ async function waitForBridgeResult(
           try {
             const parsed = JSON.parse(content);
             if (idToMatch && parsed._commandId !== undefined) {
-              // New bridge: precise match on the exact command id.
               if (parsed._commandId === idToMatch) {
                 return content;
               }
             } else if (content.length !== lastSize) {
-              // Graceful fallback for an older bridge that doesn't echo _commandId
-              // (or when no id is available): accept a fresh, non-"waiting" result
-              // matching the command name. clearResultsFile() writes a "waiting"
-              // placeholder before each call, so this won't latch onto a stale result.
+              // Older bridge that doesn't echo _commandId: accept a fresh,
+              // non-"waiting" result matching the command name.
               lastSize = content.length;
               if (
                 parsed.status !== "waiting" &&
@@ -166,15 +196,45 @@ async function waitForBridgeResult(
         /* result file briefly unreadable: keep polling */
       }
     }
+    if (ackSeenAt === null && idToMatch) {
+      const ack = readJsonQuiet(ackPath);
+      if (ack && ack.commandId === idToMatch) {
+        ackSeenAt = Date.now();
+        console.error(`Command ${idToMatch} picked up by AE after ${ackSeenAt - start}ms`);
+      }
+    }
     await new Promise((r) => setTimeout(r, delay));
     delay = nextPollDelay(delay, pollMs);
   }
+
+  const now = Date.now();
+  // Last look: the panel may have acked in the final poll gap.
+  if (ackSeenAt === null && idToMatch) {
+    const ack = readJsonQuiet(ackPath);
+    if (ack && ack.commandId === idToMatch) ackSeenAt = now;
+  }
+  const diag = describeBridgeTimeout({
+    command: expectedCommand,
+    nowMs: now,
+    waitedMs: now - start,
+    acked: ackSeenAt !== null,
+    ackAtMs: ackSeenAt,
+    heartbeat: readHeartbeat(),
+  });
+  console.error(`Bridge timeout [${diag.stage}]: ${diag.error}`);
   return JSON.stringify({
-    error: `Timed out waiting for bridge result${expectedCommand ? ` for command '${expectedCommand}'` : ""}.`,
+    status: "error",
+    error: `Timed out waiting for bridge result${expectedCommand ? ` for command '${expectedCommand}'` : ""}. ${diag.error}`,
+    bridgeStage: diag.stage,
+    hint: diag.hint,
   });
 }
 
-function writeCommandFile(command: string, args: Record<string, any> = {}): string {
+function writeCommandFile(
+  command: string,
+  args: Record<string, any> = {},
+  expiresInMs: number = PICKUP_TIMEOUT_MS,
+): string {
   try {
     const commandFile = path.join(getAETempDir(), "ae_command.json");
     const commandId = nextCommandId();
@@ -184,6 +244,9 @@ function writeCommandFile(command: string, args: Record<string, any> = {}): stri
       args,
       commandId,
       timestamp: new Date().toISOString(),
+      // The panel skips the command if it only gets round to it after this time,
+      // so a command the server has already given up on never runs late.
+      expiresAtMs: Date.now() + expiresInMs,
       status: "pending",
     };
     atomicWriteSync(commandFile, JSON.stringify(commandData, null, 2));
@@ -237,17 +300,21 @@ async function sendBridgeCommand(
   args: Record<string, any> = {},
   timeoutMs: number = 7000,
   pollMs: number = 250,
+  pickupTimeoutMs: number = PICKUP_TIMEOUT_MS,
 ): Promise<string> {
   return bridgeMutex(async () => {
     clearResultsFile();
-    const id = writeCommandFile(command, args);
+    // Expire slightly after the server stops waiting for pickup, matching the
+    // pickup window used in waitForBridgeResult.
+    const pickupMs = Math.max(pickupTimeoutMs, Math.min(timeoutMs, pickupTimeoutMs * 4));
+    const id = writeCommandFile(command, args, pickupMs + 1000);
     if (!id) {
       return JSON.stringify({
         status: "error",
         error: `Failed to write the '${command}' command to the bridge folder. Check folder permissions / that it is not a OneDrive-redirected path.`,
       });
     }
-    return waitForBridgeResult(command, timeoutMs, pollMs, id);
+    return waitForBridgeResult(command, timeoutMs, pollMs, id, pickupTimeoutMs);
   });
 }
 
@@ -2558,7 +2625,7 @@ server.tool(
 
 // Bump this whenever the bridge .jsx protocol changes, and keep it in sync with
 // BRIDGE_VERSION in src/scripts/mcp-bridge-auto.jsx. check-bridge warns on mismatch.
-const EXPECTED_BRIDGE_VERSION = "1.13.0-mcp-enhanced";
+const EXPECTED_BRIDGE_VERSION = "1.14.0-mcp-enhanced";
 
 server.tool(
   "check-bridge",
@@ -2566,7 +2633,7 @@ server.tool(
   {},
   async () => {
     try {
-      const raw = await sendBridgeCommand("ping", {}, 5000, 200);
+      const raw = await sendBridgeCommand("ping", {}, 5000, 200, 8000);
       let parsed: any = null;
       try {
         parsed = JSON.parse(raw);
@@ -2612,6 +2679,12 @@ server.tool(
                     ? "Reload the current panel: run `npm run install-bridge`, then FULLY quit and reopen After Effects, reopen Window > mcp-bridge-auto.jsx, and restart the MCP client. (The version string alone is unreliable - a stale panel can still report the right version.)"
                     : "Open After Effects and open the panel via Window > mcp-bridge-auto.jsx (keep it open). Ensure 'Allow Scripts to Write Files and Access Network' is enabled. Also confirm the AE_MCP_BRIDGE_DIR env var (if set) matches on both sides.",
                   expectedBridgeVersion: EXPECTED_BRIDGE_VERSION,
+                  lastPanelHeartbeatSecondsAgo: (() => {
+                    const hb = readHeartbeat();
+                    return hb && typeof hb.t === "number"
+                      ? Math.round((Date.now() - hb.t) / 1000)
+                      : null;
+                  })(),
                   raw,
                 },
                 null,
