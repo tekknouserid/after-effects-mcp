@@ -102,10 +102,31 @@
       return typeof res !== "string" || res === "EvalScript error." || res.indexOf("EvalScript error") === 0;
     }
 
+    // Top-level ExtendScript (evalScript runs it in the GLOBAL scope), so that
+    // $.evalFile defines the bridge's functions and vars globally. Its value is
+    // the last expression: "ok:<version>" or "error:<message>".
+    function mcpGlobalLoadScript(p) {
+      var token = String(now()) + "-" + Math.floor(Math.random() * 1e6);
+      var P = JSON.stringify(p), T = JSON.stringify(token);
+      // ok() only when the GLOBAL mcpHeadlessRunPending carries this load's token,
+      // i.e. it really is the copy we just loaded (not a stale one left behind by
+      // the old ScriptUI panel). First try $.evalFile; if that did not land in the
+      // global scope, fall back to a top-level eval of the file's source.
+      return "$.global.MCP_HEADLESS = true; $.global.__mcpLoadToken = " + T + "; $.global.__mcpLoadResult = '';" +
+        "function __mcpIsOurs() { return typeof mcpHeadlessRunPending === 'function' && mcpHeadlessRunPending.__loadToken === " + T + "; }" +
+        "try { $.evalFile(new File(" + P + ")); } catch (e1) { $.global.__mcpLoadResult = 'error:' + e1.toString() + (e1.line ? ' (line ' + e1.line + ')' : ''); }" +
+        "if (!__mcpIsOurs() && $.global.__mcpLoadResult === '') {" +
+        "  try { var __f = new File(" + P + "); __f.encoding = 'UTF-8'; __f.open('r'); var __src = __f.read(); __f.close(); eval(__src); }" +
+        "  catch (e2) { $.global.__mcpLoadResult = 'error:' + e2.toString() + (e2.line ? ' (line ' + e2.line + ')' : ''); } }" +
+        "if ($.global.__mcpLoadResult === '') { $.global.__mcpLoadResult = __mcpIsOurs() ? ('ok:' + BRIDGE_VERSION) : 'error:the bridge loaded but its functions are not global'; }" +
+        "$.global.MCP_HEADLESS = false;" +
+        "$.global.__mcpLoadResult;";
+    }
+
     function load(cb) {
       if (st.loading) return;
       st.loading = true;
-      var script = "mcpLoadBridge(" + JSON.stringify(String(jsxPath).replace(/\\/g, "/")) + ")";
+      var script = mcpGlobalLoadScript(String(jsxPath).replace(/\\/g, "/"));
       evalScript(script, function (res) {
         st.loading = false;
         if (typeof res === "string" && res.indexOf("ok:") === 0) {

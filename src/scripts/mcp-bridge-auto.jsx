@@ -4709,6 +4709,10 @@ function mcpHeadlessRunPending() {
     });
 }
 
+// Stamp this copy so the HTML panel can verify that the GLOBAL entry point is the
+// one it just loaded (see mcpGlobalLoadScript in cep/main.js).
+if (MCP_HEADLESS) { try { mcpHeadlessRunPending.__loadToken = $.global.__mcpLoadToken; } catch (eTok) {} }
+
 function startCommandChecker() {
     if (MCP_HEADLESS) return; // the HTML panel polls; no scheduled task
     if (cepPanelActive()) {
