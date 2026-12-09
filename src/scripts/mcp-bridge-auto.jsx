@@ -2897,9 +2897,24 @@ var isAE2025OrLater = aeVersion >= 25.0;
 // When launched via Window > mcp-bridge-auto.jsx, AE passes the dockable Panel as
 // top-level `this` - reuse it so the UI lives in ONE clean docked panel (no empty
 // leftover). Fall back to a floating palette only when run via File > Scripts.
-var panel = (this instanceof Panel)
-    ? this
-    : new Window("palette", "MCP Bridge Auto", undefined, { resizeable: true });
+// HEADLESS mode: the HTML (CEP) bridge panel loads this file with
+// $.global.MCP_HEADLESS = true. It polls the bridge folder from JavaScript and only
+// calls into ExtendScript (mcpHeadlessRunPending) when a command is waiting, so no
+// repeating app.scheduleTask runs at all. That matters because AE refuses to run
+// ANY script while a modal dialog is open and shows "Cannot run a script while a
+// modal dialog is waiting for response" - which also kills the scheduled timer.
+// In headless mode the ScriptUI widgets below are inert stand-ins.
+var MCP_HEADLESS = !!($.global.MCP_HEADLESS);
+function mcpStubWidget() {
+    return { text: "", value: true, preferredSize: {}, children: [], alignment: null,
+             layout: { layout: function () {}, resize: function () {} },
+             add: function () { return mcpStubWidget(); } };
+}
+var panel = MCP_HEADLESS
+    ? mcpStubWidget()
+    : ((this instanceof Panel)
+        ? this
+        : new Window("palette", "MCP Bridge Auto", undefined, { resizeable: true }));
 panel.orientation = "column";
 panel.alignChildren = ["fill", "top"];
 panel.spacing = 10;
@@ -2928,7 +2943,7 @@ var currentCommandId = "";
 // command under concurrent/rapid tool dispatch). The server matches results purely
 // by _commandId, so AE never needs to write the command file at all.
 var lastProcessedCommandId = "";
-var BRIDGE_VERSION = "1.14.0-mcp-enhanced";
+var BRIDGE_VERSION = "1.15.0-mcp-enhanced";
 // Pure read-only commands: they never mutate the project, so we skip the undo
 // group for them (no empty "MCP: ping" entries cluttering Edit > Undo History).
 var READ_ONLY_COMMANDS = {
@@ -4510,7 +4525,43 @@ function logToPanel(message) {
 }
 
 
-function checkForCommands() {
+// True when the HTML (CEP) bridge panel is running: it rewrites the heartbeat file
+// with host "cep" every ~2s. Checked from the old ScriptUI timer (at most every 2s)
+// so it can switch itself off; works whether or not both panels share an engine.
+var lastCepCheckMs = 0;
+// What the last pickup did: "executed", "expired" or "acked-elsewhere".
+var lastPickupOutcome = "";
+var cepSeenActive = false;
+function cepPanelActive() {
+    var now = new Date().getTime();
+    if (now - lastCepCheckMs < 2000) return cepSeenActive;
+    lastCepCheckMs = now;
+    cepSeenActive = false;
+    try {
+        var f = new File(getBridgeFolder().fsName + "/ae_mcp_heartbeat.json");
+        if (f.exists) {
+            f.encoding = "UTF-8"; f.open("r"); var c = f.read(); f.close();
+            var hb = JSON.parse(c);
+            cepSeenActive = !!(hb && hb.host === "cep" && (now - Number(hb.t)) < 10000);
+        }
+    } catch (e) {}
+    return cepSeenActive;
+}
+// Another poller (the other panel) may already have picked this command up; the
+// ack file records that. ExtendScript runs serially on AE's main thread, so the
+// second poller always sees the first one's ack.
+function alreadyAcked(commandId) {
+    if (!commandId) return false;
+    try {
+        var f = new File(getBridgeFolder().fsName + "/ae_mcp_ack.json");
+        if (!f.exists) return false;
+        f.encoding = "UTF-8"; f.open("r"); var c = f.read(); f.close();
+        var a = JSON.parse(c);
+        return !!(a && a.commandId === commandId);
+    } catch (e) { return false; }
+}
+
+function checkForCommands(fromCep) {
     // The repeating scheduled task can outlive the panel: when the panel is closed
     // its widgets are destroyed and become invalid. Touching one then throws
     // "Object is invalid" (and the modal blanks the reopened panel). So if our UI is
@@ -4521,8 +4572,19 @@ function checkForCommands() {
         try { if ($.global.mcpCheckTaskId != null) app.cancelTask($.global.mcpCheckTaskId); } catch (e) {}
         return;
     }
+    if (!fromCep && cepPanelActive()) {
+        // The HTML bridge panel has taken over polling: stop this timer for good,
+        // so it can never trip the "modal dialog" script error again.
+        try { if ($.global.mcpCheckTaskId != null) app.cancelTask($.global.mcpCheckTaskId); } catch (eC) {}
+        $.global.mcpCheckTaskId = null;
+        try {
+            statusText.text = "Inactive - the MCP Bridge HTML panel is handling commands";
+            logToPanel("MCP Bridge HTML panel detected: this panel has stopped polling. You can close it.");
+        } catch (eS) {}
+        return;
+    }
     if (isChecking) return;
-    writeHeartbeat(autoOn);
+    if (!fromCep) writeHeartbeat(autoOn);
     if (!autoOn) return;
 
     isChecking = true;
@@ -4553,11 +4615,16 @@ function checkForCommands() {
                     lastProcessedCommandId = commandKey;
                     currentCommandId = commandData.commandId || "";
                     var expiresAt = Number(commandData.expiresAtMs);
-                    if (expiresAt > 0 && new Date().getTime() > expiresAt) {
+                    if (alreadyAcked(currentCommandId)) {
+                        lastPickupOutcome = "acked-elsewhere";
+                        logToPanel("Command " + commandData.command + " was already picked up by the other bridge panel; skipping.");
+                    } else if (expiresAt > 0 && new Date().getTime() > expiresAt) {
                         // The server already gave up waiting (AE was busy too long).
                         // Running it now would be a surprise late edit, so skip it.
+                        lastPickupOutcome = "expired";
                         logToPanel("Skipped expired command: " + commandData.command + " (AE was busy when it arrived)");
                     } else {
+                        lastPickupOutcome = "executed";
                         writeAck(currentCommandId, commandData.command);
                         executeCommand(commandData.command, commandData.args || {});
                     }
@@ -4598,7 +4665,36 @@ function initLastProcessedCommand() {
     }
 }
 
+// Called by the HTML (CEP) panel when it has seen a new command in the bridge
+// folder. Runs the same pickup logic as checkForCommands (dedup, expiry, ack,
+// execute, write result) exactly once, and returns a short JSON status for the
+// panel's log. Never schedules anything.
+function mcpHeadlessRunPending() {
+    var before = lastProcessedCommandId;
+    lastPickupOutcome = "";
+    var wasChecking = isChecking;
+    isChecking = false;
+    var saved;
+    try { saved = autoRunCheckbox.value; autoRunCheckbox.value = true; } catch (e0) {}
+    try { checkForCommands(true); } finally {
+        try { autoRunCheckbox.value = saved; } catch (e1) {}
+        isChecking = wasChecking;
+    }
+    return JSON.stringify({
+        ran: lastProcessedCommandId !== before && lastPickupOutcome === "executed",
+        outcome: lastProcessedCommandId !== before ? lastPickupOutcome : "nothing-new",
+        commandId: lastProcessedCommandId,
+        status: (function () { try { return "" + statusText.text; } catch (e) { return ""; } })()
+    });
+}
+
 function startCommandChecker() {
+    if (MCP_HEADLESS) return; // the HTML panel polls; no scheduled task
+    if (cepPanelActive()) {
+        logToPanel("The MCP Bridge HTML panel is active, so this panel will not poll. You can close it.");
+        statusText.text = "Inactive - the MCP Bridge HTML panel is handling commands";
+        return;
+    }
     // Cancel any task left scheduled by a previous panel instance. Panels are re-run
     // on close+reopen; without this the old repeating task keeps firing (hitting
     // destroyed widgets) and duplicates accumulate. $.global survives the re-run, so
@@ -4624,7 +4720,9 @@ initLastProcessedCommand();
 startCommandChecker();
 
 
-if (panel instanceof Window) {
+if (MCP_HEADLESS) {
+    // nothing to show: the HTML panel is the UI
+} else if (panel instanceof Window) {
     // Floating palette path (File > Scripts > Run Script File)
     panel.layout.layout(true);
     panel.center();

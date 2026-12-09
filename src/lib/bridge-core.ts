@@ -304,9 +304,14 @@ export function bridgeWaitDeadline(
 }
 
 export interface BridgeHeartbeat {
-  t?: number; // epoch ms of the panel's last idle poll
+  t?: number; // epoch ms of the panel's last idle poll (or the HTML panel's tick)
   autoRun?: boolean;
-  bridgeVersion?: string;
+  bridgeVersion?: string | null;
+  // Written only by the HTML (CEP) panel, which keeps ticking even while AE is
+  // blocked, so it can say WHAT is blocking a command:
+  host?: "cep";
+  inFlight?: { commandId?: string; command?: string; since?: number } | null;
+  lastError?: { commandId?: string; message?: string; t?: number } | null;
 }
 
 /**
@@ -316,6 +321,7 @@ export interface BridgeHeartbeat {
  */
 export function describeBridgeTimeout(opts: {
   command?: string;
+  commandId?: string;
   nowMs: number;
   waitedMs: number;
   acked: boolean;
@@ -344,6 +350,32 @@ export function describeBridgeTimeout(opts: {
   }
 
   const age = opts.nowMs - hb.t;
+
+  if (hb.host === "cep") {
+    if (age > 8000) {
+      return {
+        stage: "html-panel-closed",
+        error: `After Effects never picked up ${cmd}: the MCP Bridge HTML panel has not checked in for ${secs(age)}.`,
+        hint: "The MCP Bridge panel (Window > Extensions > MCP Bridge) is closed, or After Effects is not running / has crashed. Reopen it.",
+      };
+    }
+    if (opts.commandId && hb.lastError && hb.lastError.commandId === opts.commandId) {
+      return {
+        stage: "ae-refused-dialog-open",
+        error: hb.lastError.message || `After Effects refused to run ${cmd} (a dialog was probably open).`,
+        hint: "A dialog is open in After Effects (Composition Settings, Save As, a warning...). AE may also show 'Cannot run a script while a modal dialog is waiting for response' - click OK, close the dialog, then retry.",
+      };
+    }
+    if (opts.commandId && hb.inFlight && hb.inFlight.commandId === opts.commandId) {
+      const waited = typeof hb.inFlight.since === "number" ? opts.nowMs - hb.inFlight.since : opts.waitedMs;
+      return {
+        stage: "waiting-on-ae",
+        error: `The bridge handed ${cmd} to After Effects ${secs(waited)} ago, but AE has not started it.`,
+        hint: "AE is blocked: most likely a dialog is open, or it is busy rendering / playing a RAM preview. Close the dialog or stop the preview; the command will be skipped if it starts too late.",
+      };
+    }
+  }
+
   if (hb.autoRun === false) {
     return {
       stage: "auto-run-off",

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>MCP Bridge</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #232323; color: #c8c8c8;
+    font: 12px/1.4 -apple-system, "Segoe UI", Arial, sans-serif; height: 100%; }
+  body { display: flex; flex-direction: column; padding: 10px; box-sizing: border-box; gap: 8px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #777; flex: none; }
+  .dot.ok { background: #3fbf6f; } .dot.busy { background: #e0b040; } .dot.err { background: #e05555; }
+  #status { font-weight: 600; color: #e6e6e6; }
+  #sub { color: #8f8f8f; font-size: 11px; }
+  label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  button { background: #3a3a3a; color: #ddd; border: 1px solid #4a4a4a; border-radius: 3px;
+    padding: 3px 10px; font: inherit; cursor: pointer; }
+  button:hover { background: #454545; }
+  #log { flex: 1; overflow-y: auto; background: #1b1b1b; border: 1px solid #333; border-radius: 3px;
+    padding: 6px; font: 11px/1.45 Consolas, Menlo, monospace; white-space: pre-wrap; color: #a9a9a9; }
+  #log .e { color: #e58a8a; } #log .w { color: #d8b866; }
+</style>
+</head>
+<body>
+  <div class="row"><span id="dot" class="dot"></span><span id="status">Starting...</span></div>
+  <div id="sub"></div>
+  <div class="row" style="justify-content: space-between">
+    <label><input type="checkbox" id="autorun" checked> Auto-run commands</label>
+    <button id="reload" title="Reload the bridge scripts into After Effects">Reload bridge</button>
+  </div>
+  <div id="log"></div>
+  <script src="main.js"></script>
+</body>
+</html>

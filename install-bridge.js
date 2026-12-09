@@ -192,7 +192,18 @@ try {
   }
   console.log('3. Enable "Allow Scripts to Write Files and Access Network"');
   console.log("4. Restart After Effects");
-  console.log("5. Open the bridge panel: Window > mcp-bridge-auto.jsx");
+  console.log("5. Open the bridge panel: Window > Extensions > MCP Bridge");
+  console.log("   (the old Window > mcp-bridge-auto.jsx panel is kept as a fallback)");
+
+  // Also install the HTML (CEP) panel, which polls without AE's script engine and
+  // so no longer trips "Cannot run a script while a modal dialog is waiting".
+  try {
+    const { installCep } = await import("./install-cep.js");
+    installCep();
+  } catch (cepError) {
+    console.warn(`\nCould not install the MCP Bridge HTML panel: ${cepError.message}`);
+    console.warn("The old ScriptUI panel still works. Retry with: npm run install-cep");
+  }
 } catch (error) {
   console.error(`Error installing script: ${error.message}`);
   console.error("\nPlease try manual installation:");

@@ -37,6 +37,26 @@ One round trip:
 The whole clear-write-wait cycle is serialized by a small promise-queue mutex so
 two concurrent tool calls cannot clobber each other's files.
 
+## The HTML (CEP) panel
+
+After Effects refuses to run any script while a modal dialog is open, and shows
+"Cannot run a script while a modal dialog is waiting for response". The original
+ScriptUI panel polled with a repeating `app.scheduleTask` 4x a second, so ANY
+dialog the user opened tripped that alert, the alert froze the bridge, and AE
+killed the timer.
+
+`cep/` is an HTML panel (Window > Extensions > MCP Bridge) that polls the bridge
+folder from JavaScript (Node `fs`), outside AE's script engine. It calls into
+ExtendScript (`mcpHeadlessRunPending()` in `mcp-bridge-auto.jsx`, loaded headless
+by `cep/host.jsx`) only when a command is actually waiting, and never retries a
+refused one. Its heartbeat carries `host: "cep"`, `inFlight` and `lastError`, so a
+timeout can say "a dialog is open in AE" or "AE has not started it yet". The old
+ScriptUI panel sees that heartbeat and switches its timer off; the ack file
+guarantees a command never runs twice if both are open.
+
+`npm run install-bridge` installs both (the HTML panel into the per-user CEP
+extensions folder, enabling unsigned extensions via PlayerDebugMode).
+
 ## The shared folder
 
 Both sides must resolve to the **same** folder. On Windows, `Documents` is often

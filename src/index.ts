@@ -215,6 +215,7 @@ async function waitForBridgeResult(
   }
   const diag = describeBridgeTimeout({
     command: expectedCommand,
+    commandId: idToMatch,
     nowMs: now,
     waitedMs: now - start,
     acked: ackSeenAt !== null,
@@ -2625,7 +2626,7 @@ server.tool(
 
 // Bump this whenever the bridge .jsx protocol changes, and keep it in sync with
 // BRIDGE_VERSION in src/scripts/mcp-bridge-auto.jsx. check-bridge warns on mismatch.
-const EXPECTED_BRIDGE_VERSION = "1.14.0-mcp-enhanced";
+const EXPECTED_BRIDGE_VERSION = "1.15.0-mcp-enhanced";
 
 server.tool(
   "check-bridge",
