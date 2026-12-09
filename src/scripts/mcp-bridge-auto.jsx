@@ -4669,7 +4669,28 @@ function initLastProcessedCommand() {
 // folder. Runs the same pickup logic as checkForCommands (dedup, expiry, ack,
 // execute, write result) exactly once, and returns a short JSON status for the
 // panel's log. Never schedules anything.
+// AE's ScriptUI panels share this engine's globals. If the old ScriptUI panel was
+// loaded after the HTML panel, its widgets replaced our stand-ins; once that panel
+// is closed they are destroyed and touching them throws "Object is invalid", which
+// made every command silently skip. Swap any dead widget back to a stand-in.
+function mcpEnsureLiveWidgets() {
+    var dead = false;
+    try { var a = autoRunCheckbox.value; var b = statusText.text; var c = logText.text; } catch (e) { dead = true; }
+    if (!dead) {
+        try { if (panel instanceof Window && !panel.visible) dead = true; } catch (e2) { dead = true; }
+    }
+    if (dead) {
+        panel = mcpStubWidget();
+        statusText = mcpStubWidget();
+        logText = mcpStubWidget();
+        autoRunCheckbox = mcpStubWidget();
+        autoRunCheckbox.value = true;
+    }
+    return dead;
+}
+
 function mcpHeadlessRunPending() {
+    mcpEnsureLiveWidgets();
     var before = lastProcessedCommandId;
     lastPickupOutcome = "";
     var wasChecking = isChecking;

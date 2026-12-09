@@ -148,6 +148,25 @@
           } else {
             var parsed = null;
             try { parsed = JSON.parse(res); } catch (e) { /* ignore */ }
+            if (parsed && !parsed.ran && parsed.outcome === "nothing-new" &&
+                parsed.commandId !== (cmd.commandId || cmd.timestamp)) {
+              // AE ran our entry point but never even read the command: the bridge
+              // scripts in AE are in a bad state. Reload them and try once more.
+              if (!cmd._retried) {
+                ui.log("Bridge in AE did not read '" + cmd.command + "'. Reloading the bridge and retrying once.", "w");
+                st.loaded = false;
+                cmd._retried = true;
+                load(function (okLoad) { if (okLoad) dispatch(cmd); });
+                heartbeat(true);
+                refreshStatus();
+                return;
+              }
+              st.lastError = { commandId: cmd.commandId, message: "The bridge in After Effects did not read '" + cmd.command + "' even after a reload. Close and reopen the MCP Bridge panel.", t: now() };
+              ui.log(st.lastError.message, "e");
+              heartbeat(true);
+              refreshStatus();
+              return;
+            }
             var ok = parsed && parsed.ran;
             st.lastCompleted = { commandId: cmd.commandId, t: now() };
             if (st.lastError && st.lastError.commandId !== cmd.commandId) st.lastError = null;
